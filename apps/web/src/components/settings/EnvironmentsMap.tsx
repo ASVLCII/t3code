@@ -1717,13 +1717,15 @@ const FleetScene = memo(function FleetScene({
               />
               <path
                 d={geometry.d}
-                pathLength={1}
                 stroke="currentColor"
-                strokeLinecap="butt"
-                strokeWidth={1.75}
-                strokeDasharray="1 1"
-                strokeDashoffset={role === "primary" ? 0 : 1}
-                className="text-success motion-safe:transition-[stroke-dashoffset] motion-safe:duration-400 motion-safe:ease-out"
+                strokeLinecap="round"
+                strokeWidth={3}
+                vectorEffect="non-scaling-stroke"
+                style={{
+                  clipPath:
+                    role === "primary" ? "inset(0) stroke-box" : "inset(0 100% 0 0) stroke-box",
+                }}
+                className="text-success motion-safe:transition-[clip-path] motion-safe:duration-400 motion-safe:ease-out"
               />
             </g>
           );

@@ -274,6 +274,13 @@ it("swaps or disables only the live secondary and follows the prepared route", a
   await using screen = await render(mapView([machine("Desk", "vpn")]));
   const primary = screen.getByRole("button", { name: "Desk, LAN, Primary" });
   await expect.element(primary).toBeVisible();
+  const solidRoutes = () =>
+    Array.from(
+      document.querySelectorAll<SVGPathElement>('path[vector-effect="non-scaling-stroke"]'),
+    ).filter((path) => path.style.clipPath === "inset(0px) stroke-box");
+  const [initialRoute] = solidRoutes();
+  expect(initialRoute).toBeDefined();
+  expect(initialRoute?.hasAttribute("stroke-dasharray")).toBe(false);
   primary
     .element()
     .dispatchEvent(new PointerEvent("click", { pointerType: "touch", detail: 1, bubbles: true }));
@@ -287,6 +294,8 @@ it("swaps or disables only the live secondary and follows the prepared route", a
   await expect.element(primary).toBeVisible();
   await screen.rerender(mapView([machine("Desk", "lan")], "vpn"));
   const secondary = screen.getByRole("button", { name: "Desk, LAN, Secondary" });
+  expect(solidRoutes()).toHaveLength(1);
+  expect(solidRoutes()[0]).not.toBe(initialRoute);
   await secondary.click({ button: "right" });
   await page.getByRole("menuitem", { name: "Set as primary" }).click();
   expect(command).toHaveBeenLastCalledWith({
