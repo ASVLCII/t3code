@@ -196,6 +196,81 @@ describe("environment voice input", () => {
     expect(harness.deleted).toEqual(["file:///voice.m4a"]);
   });
 
+  it("retries a failed stream repeatedly without reopening the microphone", async () => {
+    const finish = vi
+      .fn<NonNullable<PreparedVoiceTranscription["streaming"]>["finish"]>()
+      .mockRejectedValueOnce(new Error("stream failed"))
+      .mockRejectedValueOnce(new Error("retry failed"))
+      .mockResolvedValueOnce("recovered");
+    const { controller, recorder, commits } = createHarness({
+      retryFailedRecording: true,
+      getTranscriber: () => ({ prepare: async () => preparedStreamingTranscription(finish) }),
+    });
+    recorder.uri = null;
+    await controller.start();
+    await controller.stop();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(controller.currentState).toMatchObject({ phase: "error", errorAction: "retry" });
+      await controller.start();
+      expect(recorder.record).toHaveBeenCalledOnce();
+    }
+    expect(recorder.prepareToRecordAsync).toHaveBeenCalledOnce();
+    expect(recorder.stop).toHaveBeenCalledOnce();
+    expect(commits.map((commit) => commit.text)).toEqual(["hello recovered"]);
+    expect(controller.currentState.phase).toBe("idle");
+  });
+
+  it("flushes a broken stream and drops an in-flight retry when the owner changes", async () => {
+    const started = deferred<AbortSignal>();
+    const result = deferred<string>();
+    const finish = vi
+      .fn<NonNullable<PreparedVoiceTranscription["streaming"]>["finish"]>()
+      .mockRejectedValueOnce(new Error("connection closed"))
+      .mockImplementationOnce(({ signal }) => {
+        started.resolve(signal);
+        return result.promise;
+      });
+    const { controller, recorder, commits } = createHarness({
+      retryFailedRecording: true,
+      getTranscriber: () => ({ prepare: async () => preparedStreamingTranscription(finish) }),
+    });
+    recorder.uri = null;
+    await controller.start();
+    await controller.interruptRecording({ code: "transcription-failed", message: "closed" });
+    expect(recorder.stop).toHaveBeenCalledOnce();
+    expect(finish).toHaveBeenCalledOnce();
+    const retry = controller.start();
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
+    controller.ownerChanged();
+    expect(signal.aborted).toBe(true);
+    result.resolve("late result");
+    await retry;
+    expect(commits).toEqual([]);
+    await controller.start();
+    expect(recorder.record).toHaveBeenCalledTimes(2);
+    controller.cancel();
+  });
+
+  it.each(["cancel", "ownerChanged", "dispose"] as const)(
+    "drops failed streaming audio on %s",
+    async (discard) => {
+      const finish = vi.fn().mockRejectedValue(new Error("stream failed"));
+      const { controller, recorder } = createHarness({
+        retryFailedRecording: true,
+        getTranscriber: () => ({ prepare: async () => preparedStreamingTranscription(finish) }),
+      });
+      recorder.uri = null;
+      await controller.start();
+      await controller.stop();
+      controller[discard]();
+      await controller.start();
+      expect(recorder.record).toHaveBeenCalledTimes(2);
+      expect(finish).toHaveBeenCalledOnce();
+      controller.cancel();
+    },
+  );
+
   it("flushes capture before finishing a stream and commits once without a file", async () => {
     const events: string[] = [];
     const harness = createHarness({

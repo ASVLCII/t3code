@@ -8,6 +8,9 @@ export type VoiceTranscriptionOptions = {
 };
 
 export type VoiceStreamingSession = {
+  /** False when the stream failed before capturing any audio. */
+  readonly canRetry?: boolean;
+  /** After a failed finish, subsequent calls retry the captured take with a fresh signal. */
   readonly finish: (options: VoiceTranscriptionOptions) => Promise<string>;
 };
 

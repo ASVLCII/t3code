@@ -419,7 +419,7 @@ export class VoiceInputController {
   private recordingConfigured = false;
   private finishing = false;
   private retryRecording: {
-    uri: string;
+    uri: string | null;
     ownerKey: string;
     transcription: PreparedVoiceTranscription;
   } | null = null;
@@ -612,6 +612,10 @@ export class VoiceInputController {
       return;
     }
     if (this.state.phase !== "recording") return;
+    if (failure.code === "transcription-failed" && this.transcription?.streaming) {
+      // Flush the worklet before collecting the failed stream's final result.
+      return this.stop();
+    }
     this.rememberRecordingUri(completedUri);
     this.recordingUri = completedUri ?? this.recordingUri;
     return this.discardRecording(failure);
@@ -718,11 +722,11 @@ export class VoiceInputController {
       const capturedDraft = this.capturedDraft;
       let transcript: string;
       // A live start that resolved without text leaves the recorded file as the only source.
-      let fromFile = false;
+      let retryable = false;
       try {
         const live = this.liveTranscription ? await this.liveTranscription : null;
         if (live && "error" in live) throw live.error;
-        fromFile = live?.text == null && !transcription.streaming;
+        retryable = live?.text == null;
         transcript =
           live?.text ??
           (await runTranscriptionOperation(() =>
@@ -735,8 +739,9 @@ export class VoiceInputController {
           if (
             this.dependencies.retryFailedRecording &&
             errorCode(error) !== "preparation-failed" &&
-            fromFile &&
-            recordingUri
+            errorCode(error) !== "cancelled" &&
+            retryable &&
+            transcription.streaming?.canRetry !== false
           ) {
             this.retryRecording = {
               uri: recordingUri,
@@ -872,7 +877,7 @@ export class VoiceInputController {
       } catch {}
     }
     this.ownedRecordingUris.clear();
-    if (this.retryRecording) this.ownedRecordingUris.add(this.retryRecording.uri);
+    this.rememberRecordingUri(this.retryRecording?.uri ?? null);
   }
 
   private rememberRecordingUri(uri: string | null): void {

@@ -25,6 +25,39 @@ type PreparedBrowserTranscription = PreparedVoiceTranscription & {
   readonly streaming?: VoiceStreamingSession & { readonly feed: (pcm: Float32Array) => void };
 };
 
+// The controller owns this take until success or discard. Keep the worklet buffers by
+// reference and only build a batch recording if the user retries a failed stream.
+function retryableStream(
+  stream: VoiceStreamingSession,
+  chunks: Float32Array<ArrayBuffer>[],
+  transcribe: PreparedVoiceTranscription["transcribe"],
+): VoiceStreamingSession {
+  let first = true;
+  let batch: Blob | undefined;
+  return {
+    get canRetry() {
+      return batch !== undefined || chunks.some((chunk) => chunk.length > 0);
+    },
+    async finish(options) {
+      if (first) {
+        first = false;
+        const text = await stream.finish(options);
+        chunks.length = 0;
+        return text;
+      }
+      options.signal.throwIfAborted();
+      batch ??= new Blob(chunks, { type: "application/octet-stream" });
+      chunks.length = 0;
+      const uri = URL.createObjectURL(batch);
+      try {
+        return await transcribe(uri, options);
+      } finally {
+        URL.revokeObjectURL(uri);
+      }
+    },
+  };
+}
+
 export function createBrowserPcmCapture(
   input: {
     readonly getMicrophoneId: () => string | Promise<string>;
@@ -174,8 +207,8 @@ export function createBrowserPcmCapture(
             input.onLevel(data);
             return;
           }
-          if (feed) feed(data);
-          else chunks.push(data);
+          chunks.push(data);
+          feed?.(data);
         };
         node.onprocessorerror = () => {
           const error = translatableError(msg("Microphone processing failed."));
@@ -260,10 +293,9 @@ export function createBrowserPcmCapture(
             options.signal.throwIfAborted();
             destination = prepared;
             if (canStream() && prepared.streaming) {
-              streaming = prepared.streaming;
+              streaming = retryableStream(prepared.streaming, chunks, prepared.transcribe);
               feed = prepared.streaming.feed;
               for (const chunk of chunks) feed(chunk);
-              chunks = [];
             }
             return prepared;
           })

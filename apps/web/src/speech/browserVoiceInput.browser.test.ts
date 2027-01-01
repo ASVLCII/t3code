@@ -239,6 +239,89 @@ it("streams the opening audio in order when the destination becomes ready during
   await expect(transcription.streaming?.finish({ signal: abort.signal })).resolves.toBe("hello");
 });
 
+function captureController(platform: ReturnType<typeof createBrowserPcmCapture>) {
+  const commitDraft = vi.fn();
+  const controller = new VoiceInputController({
+    recorder: platform.recorder,
+    retryFailedRecording: true,
+    getTranscriber: () => platform.transcriber,
+    requestPermission: async () => ({ granted: true, canAskAgain: true }),
+    configureRecording: async () => {},
+    releaseRecording: async () => platform.cancelRecording(),
+    deleteRecording: platform.deleteRecording,
+    readDraft: () => ({ ownerKey: "draft", text: "", selection: { start: 0, end: 0 } }),
+    commitDraft,
+    onStateChange() {},
+  });
+  return { controller, commitDraft };
+}
+
+it("starts a fresh recording when the stream fails before capturing any samples", async () => {
+  using microphone = capture();
+  const transcribe = vi.fn().mockRejectedValue(new Error("empty batch"));
+  const finish = vi.fn().mockRejectedValue(new Error("stream failed"));
+  const platform = createBrowserPcmCapture(
+    { getMicrophoneId: () => "", onLevel() {}, onError() {} },
+    async () => ({ locale: "en", streaming: { feed() {}, finish }, transcribe }),
+  );
+  const { controller } = captureController(platform);
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+  await controller.start();
+  await controller.stop();
+  expect(finish).toHaveBeenCalledOnce();
+  expect(controller.currentState.phase).toBe("error");
+  await controller.start();
+  expect(transcribe).not.toHaveBeenCalled();
+  expect(controller.currentState.phase).toBe("recording");
+  expect(microphone.getUserMedia).toHaveBeenCalledTimes(2);
+});
+
+it("retries the entire failed stream as batch audio and releases each temporary URL", async () => {
+  using microphone = capture();
+  const ready = Promise.withResolvers<void>();
+  const streamed = Promise.withResolvers<void>();
+  const finish = vi.fn().mockRejectedValue(new Error("stream failed"));
+  const urls: string[] = [];
+  const batches: Float32Array[] = [];
+  const platform = createBrowserPcmCapture(
+    { getMicrophoneId: () => "", onLevel() {}, onError() {} },
+    async () => {
+      await ready.promise;
+      return {
+        locale: "en",
+        streaming: { feed: () => streamed.resolve(), finish },
+        async transcribe(uri, { signal }) {
+          urls.push(uri);
+          const response = await fetch(uri, { signal });
+          batches.push(new Float32Array(await response.arrayBuffer()));
+          if (batches.length === 1) throw new Error("batch failed");
+          return "recovered";
+        },
+      };
+    },
+  );
+  const { controller, commitDraft } = captureController(platform);
+  using _controller = { [Symbol.dispose]: () => controller.dispose() };
+  using revoke = vi.spyOn(URL, "revokeObjectURL");
+  await controller.start();
+  microphone.feed(new Float32Array([0.25]));
+  ready.resolve();
+  await streamed.promise;
+  microphone.feed(new Float32Array([0.5]));
+  await controller.stop();
+  expect(controller.currentState.phase).toBe("error");
+  expect(platform.recorder.uri).toBeNull();
+  await controller.start();
+  expect(controller.currentState.phase).toBe("error");
+  await controller.start();
+  expect(commitDraft).toHaveBeenCalledOnce();
+  expect(microphone.getUserMedia).toHaveBeenCalledOnce();
+  expect(finish).toHaveBeenCalledOnce();
+  const expected = new Float32Array([0.25, 0.5]);
+  expect(batches).toEqual([expected, expected]);
+  for (const url of urls) expect(revoke).toHaveBeenCalledWith(url);
+});
+
 it.each([
   { native: true, enabled: true, buffered: true, live: true },
   { native: true, enabled: false, buffered: true, live: false },
