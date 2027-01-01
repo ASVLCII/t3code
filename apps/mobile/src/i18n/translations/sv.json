@@ -3670,6 +3670,7 @@
   "05d5d32d5a866e9e": "Tailscale HTTPS",
   "ef14eca641b5417e": "Fjärrlänk",
   "8e52844c1ee827e5": ["Anslutningen till ", ["host"], " misslyckades oväntat."],
+  "b7a5303506b4b6d0": "Anslutningen har ändrats. Kontrollera de aktuella rutterna och försök igen.",
   "29896686c8f8f380": [["host"], " svarade inte när anslutningen konfigurerades."],
   "9d272cd97e977ff6": [["host"], " svarade inte på en hälsokontroll av anslutningen."],
   "be5dcef1ec279e2a": ["Skärmbilden kunde inte tas (", ["status"], "). Försök igen."],

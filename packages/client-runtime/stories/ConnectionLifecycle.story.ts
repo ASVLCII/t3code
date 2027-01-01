@@ -1,9 +1,18 @@
 import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import * as TestClock from "effect/testing/TestClock";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { EnvironmentRegistry, setRouteRole } from "../src/connection/registry.ts";
+import { subscribeTerminalMetadataFeed } from "../src/state/terminal.ts";
+import { request } from "../src/rpc/client.ts";
+import { FakeWebSocket } from "../testkit/FakeHost.ts";
 import { setBackgroundUse } from "../src/connection/backgroundUse.ts";
 import * as ClientCapabilities from "../src/platform/capabilities.ts";
 import * as Story from "../testkit/story/Story.ts";
@@ -499,6 +508,344 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
       );
     },
   );
+
+  it.effect("keeps independent ready relay standbys and swaps without redialing", () => {
+    const boxes = [1, 2].map((n) =>
+      Story.Host.define(`manual-${n}`, {
+        label: `Box ${n}`,
+        httpBaseUrl: `http://192.168.1.${n}:3773`,
+        aliasOrigins: [`https://relay-${n}.example.test`, `http://100.101.102.${n}:3773`],
+      }),
+    );
+    const [one, two] = [boxes[0]!, boxes[1]!];
+    const change = (
+      box: typeof one,
+      role: "primary" | "secondary",
+      routeId: string,
+      generation: number,
+      fail = false,
+    ) =>
+      Story.do(`set ${box.environmentId} ${role} to ${routeId}`, (state) => {
+        const action = setRouteRole(box.environmentId, { role, routeId, generation }).pipe(
+          Effect.provideService(EnvironmentRegistry, state.registry()),
+        );
+        return fail ? Effect.flip(action).pipe(Effect.asVoid) : action;
+      });
+    const check = (box: typeof one, generation: number, secondaryRouteId?: string) =>
+      Story.do(`check ${box.environmentId} roles`, (state) =>
+        Effect.gen(function* () {
+          const current = yield* state.currentState(box.environmentId);
+          expect(current?.generation).toBe(generation);
+          expect(current?.secondaryRouteId).toBe(secondaryRouteId);
+          expect(
+            state.host(box).sockets.filter((s) => s.readyState === FakeWebSocket.OPEN),
+          ).toHaveLength(secondaryRouteId ? 2 : 1);
+        }),
+      );
+    return Story.make({
+      name: "manual-route-roles",
+      initialCloudAccount: { accountId: "account-1" },
+      hosts: boxes,
+    })(
+      ...boxes.flatMap((box, index) => [
+        Story.Relay.linkHost(box, { httpBaseUrl: `https://relay-${index + 1}.example.test` }),
+        Story.Client.registerBearer(box, {
+          httpBaseUrl: `http://192.168.1.${index + 1}:3773`,
+          connectionId: `lan-${index + 1}`,
+        }),
+        Story.Client.registerBearer(box, {
+          httpBaseUrl: `http://100.101.102.${index + 1}:3773`,
+          connectionId: `tail-${index + 1}`,
+        }),
+        Story.Client.registerRelay(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Connection.expectState(box, {
+          prepared: { httpBaseUrl: `http://192.168.1.${index + 1}:3773` },
+        }),
+      ]),
+      Story.do("connect both relay standbys concurrently", (state) =>
+        Effect.forEach(
+          boxes,
+          (box) =>
+            setRouteRole(box.environmentId, {
+              role: "secondary",
+              routeId: "relay",
+              generation: 1,
+            }).pipe(Effect.provideService(EnvironmentRegistry, state.registry())),
+          { concurrency: "unbounded", discard: true },
+        ),
+      ),
+      check(one, 1, "relay"),
+      check(two, 1, "relay"),
+      Connection.remember(one),
+      Story.do("only the active transport carries the terminal subscription", (state) =>
+        Effect.gen(function* () {
+          const host = state.host(one);
+          const events = yield* Queue.unbounded<number>();
+          const origins: string[] = [];
+          const probing = yield* Deferred.make<void>();
+          const approve = yield* Deferred.make<void>();
+          const summary = (n: number) => ({
+            threadId: "thread-1",
+            terminalId: String(n),
+            cwd: "/repo",
+            worktreePath: null,
+            pid: n,
+            exitCode: null,
+            exitSignal: null,
+            status: "running",
+            label: "Terminal",
+            hasRunningSubprocess: false,
+            updatedAt: "2026-06-06T00:00:00.000Z",
+          });
+          const snapshot = (ids: number[]) => ({
+            type: "snapshot",
+            managerId: "manager",
+            terminals: ids.map(summary),
+          });
+          const event = (n: number) => ({
+            type: "remove",
+            threadId: "thread-1",
+            terminalId: String(n),
+          });
+          host.setRpcHandler(WS_METHODS.serverProbe, ({ socket, request }) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(probing, undefined);
+              yield* Deferred.await(approve);
+              socket.sendExitSuccess(request.id, {});
+            }),
+          );
+          host.setRpcHandler(
+            WS_METHODS.subscribeTerminalMetadata,
+            ({ socket, request, interrupted }) =>
+              Effect.gen(function* () {
+                origins.push(socket.origin);
+                if (origins.length === 1) {
+                  socket.sendChunk(request.id, [snapshot([1, 2, 3, 4, 5]), event(1)]);
+                  yield* Deferred.await(probing);
+                  socket.sendChunk(request.id, [event(2), event(3)]);
+                  yield* Deferred.succeed(approve, undefined);
+                } else {
+                  // The manager starts with a snapshot and may also deliver a buffered removal.
+                  socket.sendChunk(request.id, [
+                    snapshot([4, 5]),
+                    event(3),
+                    event(4),
+                    { type: "upsert", terminal: summary(3) },
+                    event(3),
+                    event(5),
+                  ]);
+                }
+                yield* Deferred.await(interrupted);
+              }),
+          );
+          const listener = yield* state
+            .registry()
+            .runStream(one.environmentId, subscribeTerminalMetadataFeed(null))
+            .pipe(
+              Stream.runForEach((feed) => Queue.offer(events, feed.terminals.length)),
+              Effect.forkChild,
+            );
+          expect(yield* Queue.take(events)).toBe(5);
+          expect(yield* Queue.take(events)).toBe(4);
+          yield* setRouteRole(one.environmentId, {
+            role: "primary",
+            routeId: "relay",
+            generation: 1,
+          }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()));
+          const received: number[] = [];
+          while (received.at(-1) !== 0) received.push(yield* Queue.take(events));
+          yield* Fiber.interrupt(listener);
+          // Accept the second snapshot and the second real removal after re-creation.
+          expect(received).toEqual([3, 2, 2, 1, 2, 1, 0]);
+          expect(origins).toEqual(["ws://192.168.1.1:3773", "wss://relay-1.example.test"]);
+          host.setRpcHandler(WS_METHODS.serverProbe, undefined);
+          host.setRpcHandler(WS_METHODS.subscribeTerminalMetadata, undefined);
+        }),
+      ),
+      check(one, 2, "lan-1"),
+      Connection.expectState(one, { prepared: { targetTag: "RelayConnectionTarget" } }),
+      change(one, "secondary", "relay", 2),
+      check(one, 3, "relay"),
+      Connection.expectTransport(one, { socketCountUnchanged: true }),
+      change(one, "primary", "tail-1", 2, true),
+      change(one, "primary", "missing", 3, true),
+      Connection.setEndpoint(one, { origin: "http://100.101.102.1:3773", failSocketOpen: true }),
+      change(one, "secondary", "tail-1", 3, true),
+      check(one, 3, "relay"),
+      Connection.setEndpoint(one, { origin: "http://100.101.102.1:3773", failSocketOpen: false }),
+      Story.do("reject a socket reporting another environment", (state) =>
+        Effect.gen(function* () {
+          const host = state.host(one);
+          const original = host.serverConfig;
+          host.serverConfig = {
+            ...original,
+            environment: state.host(two).serverConfig.environment,
+          };
+          const result = yield* setRouteRole(one.environmentId, {
+            generation: 3,
+            routeId: "tail-1",
+            role: "primary",
+          }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()), Effect.flip);
+          expect(result._tag).toBe("ConnectionBlockedError");
+          host.serverConfig = original;
+        }),
+      ),
+      check(one, 3, "relay"),
+      Story.do("drain an outstanding RPC on the retired LAN socket without replay", (state) =>
+        Effect.gen(function* () {
+          const host = state.host(one);
+          const release = yield* Deferred.make<void>();
+          const started = yield* Deferred.make<FakeWebSocket>();
+          let calls = 0;
+          host.setRpcHandler(WS_METHODS.serverProbe, ({ socket, request }) =>
+            Effect.gen(function* () {
+              calls++;
+              yield* Deferred.succeed(started, socket);
+              yield* Deferred.await(release);
+              socket.sendExitSuccess(request.id, { serverTime: "2026-06-06T00:00:00.000Z" });
+            }),
+          );
+          const rpc = yield* state
+            .registry()
+            .run(one.environmentId, request(WS_METHODS.serverProbe, {}))
+            .pipe(Effect.forkChild);
+          const old = yield* Deferred.await(started);
+          yield* setRouteRole(one.environmentId, {
+            generation: 3,
+            routeId: "tail-1",
+            role: "primary",
+          }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()));
+          expect(old.readyState).toBe(FakeWebSocket.OPEN);
+          yield* Deferred.succeed(release, undefined);
+          expect(yield* Fiber.join(rpc)).toMatchObject({ serverTime: "2026-06-06T00:00:00.000Z" });
+          expect(calls).toBe(1);
+          host.setRpcHandler(WS_METHODS.serverProbe, undefined);
+        }),
+      ),
+      Story.settle(),
+      check(one, 4, "relay"),
+      Connection.expectState(one, { prepared: { httpBaseUrl: "http://100.101.102.1:3773" } }),
+      change(one, "secondary", "lan-1", 4),
+      Story.settle(),
+      check(one, 4, "lan-1"),
+      Story.do("reject stale disable and release only the named standby", (state) =>
+        Effect.gen(function* () {
+          const disable = (expectedSecondaryRouteId: string) =>
+            setRouteRole(one.environmentId, {
+              role: "secondary",
+              generation: 4,
+              routeId: null,
+              expectedSecondaryRouteId,
+            }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()));
+          yield* Effect.flip(disable("relay"));
+          expect((yield* state.currentState(one.environmentId))?.secondaryRouteId).toBe("lan-1");
+          yield* disable("lan-1");
+        }),
+      ),
+      Story.settle(),
+      check(one, 4),
+      change(one, "primary", "lan-1", 4),
+      Story.settle(),
+      check(one, 5),
+      check(two, 1, "relay"),
+      Story.Host.setProbeBehavior(two, { mode: "silent" }),
+      Story.do("a silent standby loses readiness on promotion timeout", (state) =>
+        Effect.gen(function* () {
+          const result = yield* setRouteRole(two.environmentId, {
+            generation: 1,
+            role: "primary",
+            routeId: "relay",
+          }).pipe(
+            Effect.provideService(EnvironmentRegistry, state.registry()),
+            Effect.flip,
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("15 seconds");
+          expect(yield* Fiber.join(result)).toMatchObject({ reason: "timeout" });
+        }),
+      ),
+      Story.settle(),
+      check(two, 1),
+      Story.Host.setProbeBehavior(two, { mode: "ok" }),
+      change(two, "secondary", "relay", 1),
+      Story.do("drop only the standby", (state) =>
+        Effect.sync(() => state.host(two).dropSockets({ origin: "https://relay-2.example.test" })),
+      ),
+      Story.settle(),
+      check(two, 1),
+      change(two, "secondary", "relay", 1),
+      Story.do("disable while a replacement is still awaiting verified config", (state) =>
+        Effect.gen(function* () {
+          const host = state.host(two);
+          const gate = yield* Deferred.make<void>();
+          host.setDeferInitialConfig(gate);
+          const before = host.sockets.length;
+          const pending = yield* setRouteRole(two.environmentId, {
+            generation: 1,
+            routeId: "tail-2",
+            role: "primary",
+          }).pipe(
+            Effect.provideService(EnvironmentRegistry, state.registry()),
+            Effect.flip,
+            Effect.forkChild,
+          );
+          yield* host.awaitSocket(before);
+          yield* setRouteRole(two.environmentId, {
+            generation: 1,
+            role: "secondary",
+            routeId: null,
+            expectedSecondaryRouteId: "relay",
+          }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()), Effect.flip);
+          expect(yield* state.currentState(two.environmentId)).toMatchObject({
+            generation: 1,
+            secondaryRouteId: "relay",
+          });
+          yield* state.registry().setEnabled(two.environmentId, false);
+          yield* Fiber.join(pending);
+          yield* Deferred.succeed(gate, undefined);
+        }),
+      ),
+      Story.Client.awaitPhase(two, "available"),
+      Connection.expectTransport(two, { allSocketsClosed: true }),
+      check(one, 5),
+      change(one, "secondary", "relay", 5),
+      Story.do("removal drains a demoted LAN request without restarting the relay", (state) =>
+        Effect.gen(function* () {
+          const host = state.host(one);
+          const gate = yield* Deferred.make<void>();
+          const started = yield* Deferred.make<FakeWebSocket>();
+          host.setRpcHandler(WS_METHODS.serverProbe, ({ socket, request }) =>
+            Effect.gen(function* () {
+              if (socket.origin.startsWith("ws:")) {
+                yield* Deferred.succeed(started, socket);
+                yield* Deferred.await(gate);
+              }
+              socket.sendExitSuccess(request.id, { serverTime: "2026-06-06T00:00:00.000Z" });
+            }),
+          );
+          const rpc = yield* state
+            .registry()
+            .run(one.environmentId, request(WS_METHODS.serverProbe, {}))
+            .pipe(Effect.forkChild);
+          const old = yield* Deferred.await(started);
+          yield* setRouteRole(one.environmentId, {
+            generation: 5,
+            role: "primary",
+            routeId: "relay",
+          }).pipe(Effect.provideService(EnvironmentRegistry, state.registry()));
+          yield* state.registry().removeRoute(one.environmentId, "lan-1");
+          expect(old.readyState).toBe(FakeWebSocket.OPEN);
+          yield* Deferred.succeed(gate, undefined);
+          expect(yield* Fiber.join(rpc)).toMatchObject({ serverTime: "2026-06-06T00:00:00.000Z" });
+          host.setRpcHandler(WS_METHODS.serverProbe, undefined);
+        }),
+      ),
+      Story.settle(),
+      check(one, 6),
+      Connection.expectState(one, { prepared: { targetTag: "RelayConnectionTarget" } }),
+    );
+  });
 
   it.effect(
     "switches from silent LAN HTTP origin to answering tailnet route on checkHttpOrigin",

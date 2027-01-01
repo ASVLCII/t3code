@@ -31,6 +31,7 @@ import * as RpcClientError from "effect/rpc/RpcClientError";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import { beginRequest, beginSubscription } from "./inFlight.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
 export class EnvironmentRpcUnavailableError extends Schema.TaggedError<EnvironmentRpcUnavailableError>()(
@@ -261,7 +262,10 @@ export const requestInSession = Effect.fn("EnvironmentRpc.request", { attributes
       environmentLabel: supervisor.target.label,
       method: tag,
     });
-    return yield* method(input).pipe(Effect.ensuring(completeObservation));
+    return yield* method(input).pipe(
+      Effect.ensuring(beginRequest(session)),
+      Effect.ensuring(completeObservation),
+    );
   },
 );
 
@@ -300,7 +304,16 @@ export function runStreamInSession<TTag extends EnvironmentStreamCommandRpcTag>(
   const method = session.client[tag] as (
     input: EnvironmentRpcInput<TTag>,
   ) => Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>;
-  return Stream.unwrap(authorizeRequest(tag, input).pipe(Effect.map(() => method(input)))).pipe(
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      yield* authorizeRequest(tag, input);
+      yield* Effect.acquireRelease(
+        Effect.sync(() => beginRequest(session)),
+        (finish) => finish,
+      ).pipe(Effect.asVoid);
+      return method(input);
+    }),
+  ).pipe(
     Stream.withSpan("EnvironmentRpc.runStream", {
       attributes: { "rpc.method": tag },
     }),
@@ -411,7 +424,10 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                               stream,
                               Stream.fromEffect(options.onComplete(session)).pipe(Stream.drain),
                             );
-                      return completedStream.pipe(Stream.ensuring(completeObservation));
+                      return completedStream.pipe(
+                        Stream.ensuring(beginSubscription(session)),
+                        Stream.ensuring(completeObservation),
+                      );
                     }),
                   ).pipe(
                     Stream.tapCause((cause) =>

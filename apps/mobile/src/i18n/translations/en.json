@@ -3669,6 +3669,7 @@
   "05d5d32d5a866e9e": "Tailscale HTTPS",
   "ef14eca641b5417e": "Remote link",
   "8e52844c1ee827e5": [["host"], " connection failed unexpectedly."],
+  "b7a5303506b4b6d0": "The connection changed. Check the current routes and try again.",
   "29896686c8f8f380": [["host"], " did not respond during connection setup."],
   "9d272cd97e977ff6": [["host"], " did not respond to a connection health check."],
   "be5dcef1ec279e2a": ["Screenshot capture failed (", ["status"], "). Try again."],

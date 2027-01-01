@@ -2233,7 +2233,7 @@ describe("environment query lifecycle", () => {
     }),
   );
 
-  it.effect("does not refetch when the live socket answers a resume probe", () =>
+  it.effect("does not refetch on a resume confirmation or standby change", () =>
     Effect.gen(function* () {
       let executions = 0;
       const harness = yield* makeEnvironmentQueryHarness(Effect.sync(() => (executions += 1)));
@@ -2243,6 +2243,11 @@ describe("environment query lifecycle", () => {
       yield* SubscriptionRef.set(
         harness.supervisorState,
         queryConnectionState({ confirmedResumes: 1 }),
+      );
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(
+        harness.supervisorState,
+        queryConnectionState({ confirmedResumes: 1, secondaryRouteId: "relay" }),
       );
       yield* Effect.yieldNow;
       expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);

@@ -45,6 +45,26 @@ interface TerminalMetadataFeed {
   readonly snapshotId: string | symbol;
 }
 
+export const subscribeTerminalMetadataFeed = (_input: null) =>
+  subscribe(WS_METHODS.subscribeTerminalMetadata, {}).pipe(
+    Stream.scan(
+      (): TerminalMetadataFeed => ({ terminals: [], snapshotId: Symbol() }),
+      (feed, event): TerminalMetadataFeed => {
+        const terminals = applyTerminalMetadataStreamEvent(feed.terminals, event);
+        // The manager buffers changes while sending a snapshot. A removal
+        // already reflected in that snapshot leaves membership unchanged.
+        if (event.type === "remove" && terminals.length === feed.terminals.length) return feed;
+        return {
+          terminals,
+          snapshotId: event.type === "snapshot" ? (event.managerId ?? Symbol()) : feed.snapshotId,
+        };
+      },
+    ),
+    Stream.changesWith((previous, next) => previous === next),
+    // The scan seed is not an authoritative empty server snapshot.
+    Stream.drop(1),
+  );
+
 interface CachedTerminalBuffer {
   readonly buffer: TerminalBufferState;
   readonly attachSignature: string | undefined;
@@ -188,6 +208,8 @@ export function createTerminalEnvironmentAtoms<R, E>(
         if (attempt !== activeAttempt) return Result.failVoid;
         options?.onReply?.();
         const next = applyTerminalAttachStreamEvent(latest, event);
+        // The reducer returns the same buffer for output covered by its resume cursor.
+        if (event.type === "output" && next === latest) return Result.failVoid;
         latest = next;
         writeCachedBuffer(cacheKey, next, options?.attachSignature);
         return Result.succeed(next);
@@ -200,18 +222,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
   };
   const metadataFeed = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:terminal:metadata",
-    subscribe: (_input: null) =>
-      subscribe(WS_METHODS.subscribeTerminalMetadata, {}).pipe(
-        Stream.scan(
-          (): TerminalMetadataFeed => ({ terminals: [], snapshotId: Symbol() }),
-          (feed, event): TerminalMetadataFeed => ({
-            terminals: applyTerminalMetadataStreamEvent(feed.terminals, event),
-            snapshotId: event.type === "snapshot" ? (event.managerId ?? Symbol()) : feed.snapshotId,
-          }),
-        ),
-        // The scan seed is not an authoritative empty server snapshot.
-        Stream.drop(1),
-      ),
+    subscribe: subscribeTerminalMetadataFeed,
   });
   const terminalMetadataSummaries = Atom.family((feed: ReturnType<typeof metadataFeed>) =>
     Atom.mapResult(feed, ({ terminals }) => terminals),

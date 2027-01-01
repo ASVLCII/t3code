@@ -7,7 +7,7 @@ import * as Atom from "effect/reactivity/Atom";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
-import { AVAILABLE_CONNECTION_STATE } from "../connection/model.ts";
+import { AVAILABLE_CONNECTION_STATE, type RouteRoleRequest } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   PullRequestRoutingPermissions,
@@ -208,6 +208,11 @@ export function createEnvironmentCatalogAtoms<R, E>(
         Effect.flatMap((registry) => registry.removeRoute(input.environmentId, input.routeId)),
       ),
   });
+  const setRouteRole = createRuntimeCommand(runtime, {
+    label: "environment-catalog:set-route-role",
+    execute: (input: RouteRoleRequest & { readonly environmentId: EnvironmentIdType }) =>
+      EnvironmentRegistry.setRouteRole(input.environmentId, input),
+  });
   const reorderRoutes = createRuntimeCommand(runtime, {
     label: "environment-catalog:reorder-routes",
     scheduler: commandScheduler,
@@ -244,6 +249,7 @@ export function createEnvironmentCatalogAtoms<R, E>(
     remove,
     removeRoute,
     reorderRoutes,
+    setRouteRole,
     removeRelayEnvironments,
     retryNow,
     checkHttpOrigin,

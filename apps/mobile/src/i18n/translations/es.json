@@ -3660,6 +3660,7 @@
   "05d5d32d5a866e9e": "Tailscale HTTPS",
   "ef14eca641b5417e": "Enlace remoto",
   "8e52844c1ee827e5": ["La conexión con ", ["host"], " falló de forma inesperada."],
+  "b7a5303506b4b6d0": "La conexión ha cambiado. Revisa las rutas actuales e inténtalo de nuevo.",
   "29896686c8f8f380": [["host"], " no respondió durante la configuración de la conexión."],
   "9d272cd97e977ff6": [["host"], " no respondió a una comprobación de estado de la conexión."],
   "be5dcef1ec279e2a": ["No se pudo hacer la captura de pantalla (", ["status"], "). Inténtalo de nuevo."],

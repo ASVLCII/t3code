@@ -3957,6 +3957,7 @@
   "05d5d32d5a866e9e": "Tailscale HTTPS",
   "ef14eca641b5417e": "Zdalny link",
   "8e52844c1ee827e5": ["Połączenie z ", ["host"], " nieoczekiwanie nie powiodło się."],
+  "b7a5303506b4b6d0": "Połączenie uległo zmianie. Sprawdź bieżące trasy i spróbuj ponownie.",
   "29896686c8f8f380": [["host"], " nie odpowiedział podczas konfigurowania połączenia."],
   "9d272cd97e977ff6": [["host"], " nie odpowiedział na kontrolę stanu połączenia."],
   "be5dcef1ec279e2a": ["Przechwycenie zrzutu ekranu nie powiodło się (", ["status"], "). Spróbuj ponownie."],

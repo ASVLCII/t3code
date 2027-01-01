@@ -276,6 +276,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   /* One-off arrivals in a workflow run's timeline; nothing here loops. */
   --animate-step-in: step-in 180ms ease-out;
   --animate-step-ping: step-ping 520ms ease-out;
+  --animate-route-connecting: route-connecting 750ms linear infinite;
   --animate-check-draw: check-draw 200ms ease-out;
   /* The voice level's bars grow in once when its capsule appears. */
   --animate-voice-level-in: voice-level-in 240ms ease-out;
@@ -407,6 +408,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     to {
       opacity: 0;
       scale: 1.45;
+    }
+  }
+  @keyframes route-connecting {
+    to {
+      stroke-dashoffset: -19;
     }
   }
   @keyframes check-draw {

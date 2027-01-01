@@ -19,6 +19,8 @@ export type EnvironmentConnectionPhase =
   | "unsupported";
 
 export interface EnvironmentConnectionPresentation {
+  readonly generation?: number;
+  readonly secondaryRouteId?: string;
   readonly phase: EnvironmentConnectionPhase;
   readonly error: string | null;
   /** `error` as marked text, when the failure carries it. Read both through `connectionErrorText`. */
@@ -82,7 +84,15 @@ export function presentConnectionState(
         ...failureError(state.lastFailure),
       };
     case "connected":
-      return { phase: "connected", error: null, traceId: null };
+      return {
+        phase: "connected",
+        error: null,
+        traceId: null,
+        generation: state.generation,
+        ...(state.secondaryRouteId === undefined
+          ? {}
+          : { secondaryRouteId: state.secondaryRouteId }),
+      };
     case "backoff":
       return {
         phase: "reconnecting",

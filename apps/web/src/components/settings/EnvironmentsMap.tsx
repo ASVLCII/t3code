@@ -45,10 +45,19 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 
+import {
+  atomCommandFailureMessage,
+  isAtomCommandInterrupted,
+} from "@t3tools/client-runtime/state/runtime";
+import { environmentCatalog } from "~/connection/catalog";
+import { contextMenuSourceOf, openContextMenuFromKeyboard } from "~/contextMenuSource";
+import { ensureLocalApi } from "~/localApi";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
@@ -182,28 +191,19 @@ function healthBorder(health: PeerLinkHealth): string {
   return health.expiresInDays === null ? "border-border" : "border-warning/70";
 }
 
-/** How each route state is drawn: the one in use stands out, the rest stay quiet. */
-const ROUTE_STYLES: Record<
-  FleetRouteState,
-  { readonly wire: string; readonly width: number; readonly dash?: string; readonly pill: string }
-> = {
-  "in-use": {
-    wire: "text-success",
-    width: 1.75,
-    pill: "border-success/70 font-medium text-foreground",
-  },
-  standby: { wire: "text-muted-foreground/60", width: 1, pill: "border-border" },
-  trying: { wire: "text-warning", width: 1, dash: "1 4", pill: "border-warning/60" },
-  down: { wire: "text-muted-foreground/60", width: 1, dash: "4 4", pill: "border-dashed" },
-  idle: { wire: "text-muted-foreground/40", width: 1, dash: "4 4", pill: "border-dashed" },
-  refused: {
-    wire: "text-destructive/80",
-    width: 1,
-    dash: "4 4",
-    pill: "border-dashed border-destructive/60 text-destructive",
-  },
-  offered: { wire: "text-muted-foreground/50", width: 1, dash: "1 4", pill: "border-dotted" },
-};
+type RouteRole = "primary" | "secondary" | "unused";
+
+function routeRole(
+  edge: FleetRouteEdge,
+  environment: EnvironmentPresentation | undefined,
+): RouteRole {
+  if (edge.state === "in-use") return "primary";
+  if (edge.state === "standby" && environment?.connection.secondaryRouteId === edge.routeId)
+    return "secondary";
+  return "unused";
+}
+
+const SECONDARY_DASH = "9 10";
 
 function routeKindLabel(kind: ConnectionRouteKind, gt: GT): string {
   switch (kind) {
@@ -227,9 +227,9 @@ function routeKindLabel(kind: ConnectionRouteKind, gt: GT): string {
 function routeStateLabel(state: FleetRouteState, gt: GT): string {
   switch (state) {
     case "in-use":
-      return gt`In use`;
+      return gt`Primary`;
     case "standby":
-      return gt({ context: "a network route that is saved but not carrying traffic" })`Standby`;
+      return gt`Not in use`;
     case "trying":
       return gt`Connecting`;
     case "down":
@@ -1110,32 +1110,36 @@ function FleetCanvas({
 /** How the two families of line are read: routes by state, links by weight. */
 function FleetLegend({ twoWay }: { readonly twoWay: boolean }) {
   const gt = useGT();
-  const sample = (state: FleetRouteState) => (
-    <svg aria-hidden viewBox="0 0 18 4" className={cn("h-1 w-4.5", ROUTE_STYLES[state].wire)}>
+  const sample = (role: RouteRole) => (
+    <svg
+      aria-hidden
+      viewBox="0 0 26 4"
+      className={cn("h-1 w-6", role !== "unused" && "text-success")}
+    >
       <path
-        d="M0 2H18"
+        d="M0 2H26"
         stroke="currentColor"
-        strokeWidth={ROUTE_STYLES[state].width + 0.25}
-        strokeDasharray={ROUTE_STYLES[state].dash}
+        strokeWidth={role === "unused" ? 1 : 1.75}
+        strokeDasharray={role === "secondary" ? SECONDARY_DASH : undefined}
       />
     </svg>
   );
   return (
     <ul
       aria-label={gt`How to read the lines`}
-      className="flex min-w-0 items-center gap-x-3 overflow-clip text-2xs whitespace-nowrap text-muted-foreground"
+      className="flex min-w-0 flex-wrap items-center gap-x-3 text-2xs whitespace-nowrap text-muted-foreground"
     >
       <li className="flex items-center gap-1.5">
-        {sample("in-use")}
+        {sample("primary")}
         {routeStateLabel("in-use", gt)}
       </li>
       <li className="flex items-center gap-1.5">
-        {sample("standby")}
-        {routeStateLabel("standby", gt)}
+        {sample("secondary")}
+        {gt`Secondary`}
       </li>
       <li className="flex items-center gap-1.5">
-        {sample("down")}
-        {gt`Offline`}
+        {sample("unused")}
+        {gt`Not in use`}
       </li>
       <li className="flex items-center gap-1.5">
         <svg aria-hidden viewBox="0 0 22 6" className="h-1.5 w-5.5 text-foreground/70">
@@ -1412,6 +1416,59 @@ const FleetScene = memo(function FleetScene({
   /** The other link of the two-way link `edge` is drawn for. */
   const backOf = (edge: FleetLinkEdge) => pairs.get(edge.id)?.back;
   const routeEdges = graph.edges.filter(isRouteEdge);
+  const setRouteRole = useAtomCommand(environmentCatalog.setRouteRole, { reportFailure: false });
+  const [pending, setPending] = useState<ReadonlyMap<EnvironmentId, string>>(new Map());
+  // A standby can be replaced without changing the primary session generation.
+  const routeMenu = useRef<Pick<EnvironmentPresentation, "environmentId" | "connection"> | null>(
+    null,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dismiss the imperative context menu when its session or standby changes
+  useLayoutEffect(() => {
+    const opened = routeMenu.current;
+    if (!opened) return;
+    const current = environments.find((item) => item.environmentId === opened.environmentId);
+    if (
+      current?.connection.phase !== "connected" ||
+      current.connection.generation !== opened.connection.generation ||
+      current.connection.secondaryRouteId !== opened.connection.secondaryRouteId
+    ) {
+      routeMenu.current = null;
+      void ensureLocalApi().contextMenu.close();
+    }
+  }, [environments]);
+  const changeRoute = async (
+    environment: EnvironmentPresentation,
+    edge: FleetRouteEdge,
+    label: string,
+    action: "primary" | "secondary" | "disable",
+  ) => {
+    const { environmentId, connection } = environment;
+    setPending((current) => new Map(current).set(environmentId, edge.routeId));
+    try {
+      const result = await setRouteRole({
+        environmentId,
+        generation: connection.generation ?? 0,
+        ...(action === "disable"
+          ? { role: "secondary" as const, routeId: null, expectedSecondaryRouteId: edge.routeId }
+          : { role: action, routeId: edge.routeId }),
+      });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: [environment.label, label].join(" · "),
+            description: atomCommandFailureMessage(result, m),
+          }),
+        );
+      }
+    } finally {
+      setPending((current) => {
+        const next = new Map(current);
+        next.delete(environmentId);
+        return next;
+      });
+    }
+  };
   const focusRects = fleetFocusRects(layout);
   const tabStop = focusRects.has(roving) ? roving : FLEET_CLIENT_NODE_ID;
   const titles = COLUMN_TITLES(gt);
@@ -1625,16 +1682,41 @@ const FleetScene = memo(function FleetScene({
         {routePaintOrder.map((edge) => {
           const geometry = layout.routes.get(edge.id);
           if (geometry === undefined) return null;
-          const style = ROUTE_STYLES[edge.state];
+          const environment = environmentById.get(edge.to);
+          const role = routeRole(edge, environment);
+          const connecting =
+            edge.state === "trying" ||
+            (role === "unused" &&
+              environment &&
+              pending.get(environment.environmentId) === edge.routeId);
           return (
-            <path
-              key={edge.id}
-              d={geometry.d}
-              stroke="currentColor"
-              strokeWidth={style.width}
-              strokeDasharray={style.dash}
-              className={cn(style.wire, fadeLine(!routeLit(edge)))}
-            />
+            <g key={edge.id} className={fadeLine(!routeLit(edge))}>
+              <path
+                d={geometry.d}
+                stroke="currentColor"
+                strokeLinecap="butt"
+                strokeWidth={role === "secondary" ? 1.75 : 1}
+                strokeDasharray={role === "secondary" || connecting ? SECONDARY_DASH : undefined}
+                className={cn(
+                  role === "secondary" ? "text-success" : "text-muted-foreground/60",
+                  connecting && "motion-safe:animate-route-connecting",
+                )}
+              />
+              <path
+                d={geometry.d}
+                pathLength={1}
+                stroke="currentColor"
+                strokeLinecap="butt"
+                strokeWidth={1.75}
+                strokeDasharray="1 1"
+                strokeDashoffset={role === "primary" ? 0 : 1}
+                className={cn(
+                  "text-success",
+                  role === "primary" &&
+                    "motion-safe:transition-[stroke-dashoffset] motion-safe:duration-500",
+                )}
+              />
+            </g>
           );
         })}
         {stacks.map((stack) => {
@@ -1649,9 +1731,8 @@ const FleetScene = memo(function FleetScene({
                   key={`${stack.id}:routes`}
                   d={line.d}
                   stroke="currentColor"
-                  strokeWidth={ROUTE_STYLES.idle.width}
-                  strokeDasharray={ROUTE_STYLES.idle.dash}
-                  className={cn(ROUTE_STYLES.idle.wire, fadeLine(lit !== null && !onPath))}
+                  strokeWidth={1}
+                  className={cn("text-muted-foreground/60", fadeLine(lit !== null && !onPath))}
                 />
               );
             }
@@ -1758,23 +1839,126 @@ const FleetScene = memo(function FleetScene({
         const geometry = layout.routes.get(edge.id);
         if (geometry === undefined) return null;
         const { pill } = geometry;
-        return (
-          <span
-            key={edge.id}
-            aria-hidden
-            style={{ left: pill.x, top: pill.y, width: pill.width, height: pill.height }}
-            className={cn(
-              "absolute flex items-center justify-center rounded-full border bg-background px-1.5 text-2xs leading-none text-muted-foreground",
-              routeLit(edge) && ROUTE_STYLES[edge.state].pill,
-              // Lit routes sit over the others, whose wires pass beside them on the way in.
-              routeLit(edge) && "z-1",
-              fadeName(!routeLit(edge)),
+        const environment = environmentById.get(edge.to);
+        const role = routeRole(edge, environment);
+        const label = edge.routeLabel ?? routeKindLabel(edge.routeKind, gt);
+        const subtitle =
+          role === "primary" ? gt`Primary` : role === "secondary" ? gt`Secondary` : null;
+        const style = { left: pill.x, top: pill.y, width: pill.width, height: pill.height };
+        const className = cn(
+          "absolute flex flex-col items-center justify-center rounded-lg bg-background px-0.5 text-2xs leading-3 text-foreground",
+          role === "primary" && "border border-success",
+          role === "unused" && "border border-muted-foreground/60 text-muted-foreground",
+          routeLit(edge) ? "z-1" : "text-muted-foreground",
+        );
+        const content = (
+          <>
+            {role === "secondary" && (
+              <svg
+                aria-hidden
+                className="pointer-events-none absolute inset-0 size-full text-success"
+              >
+                <rect
+                  x={0.5}
+                  y={0.5}
+                  width={pill.width - 1}
+                  height={pill.height - 1}
+                  rx={7.5}
+                  fill="none"
+                  stroke="currentColor"
+                  pathLength={32}
+                  strokeDasharray="1 1"
+                />
+              </svg>
             )}
-          >
-            <span className="truncate">
-              {edge.routeLabel ?? routeKindLabel(edge.routeKind, gt)}
+            <span
+              className={cn("max-w-full truncate", edge.routeLabel && "text-3xs tracking-tight")}
+            >
+              {label}
             </span>
-          </span>
+            {subtitle && (
+              <span className="max-w-full truncate text-3xs leading-3 text-muted-foreground">
+                {subtitle}
+              </span>
+            )}
+          </>
+        );
+        if (
+          !environment ||
+          !environment.entry.enabled ||
+          environment.entry.target._tag === "PrimaryConnectionTarget" ||
+          environment.connection.phase !== "connected" ||
+          (role === "primary" && !environment.connection.secondaryRouteId)
+        ) {
+          return (
+            <span key={edge.id} aria-hidden style={style} className={className}>
+              {content}
+            </span>
+          );
+        }
+        const busy = pending.get(environment.environmentId);
+        const openMenu = async (event: MouseEvent<HTMLButtonElement>) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (busy !== undefined) return;
+          const primary = { id: "primary", label: gt`Set as primary` } as const;
+          const secondary = { id: "secondary", label: gt`Set as secondary` } as const;
+          const disable = { id: "disable", label: gt`Disable secondary` } as const;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          const source = contextMenuSourceOf(event);
+          const opened = {
+            environmentId: environment.environmentId,
+            connection: environment.connection,
+          };
+          routeMenu.current = opened;
+          const action = await ensureLocalApi().contextMenu.show(
+            role === "primary"
+              ? [secondary]
+              : role === "secondary"
+                ? [primary, disable]
+                : [primary, secondary],
+            source === "keyboard"
+              ? { x: bounds.left, y: bounds.bottom }
+              : { x: event.clientX, y: event.clientY },
+            source,
+          );
+          if (routeMenu.current !== opened) return;
+          routeMenu.current = null;
+          if (action) await changeRoute(environment, edge, label, action);
+        };
+        return (
+          <button
+            key={edge.id}
+            type="button"
+            data-fleet-item=""
+            style={style}
+            className={cn(
+              className,
+              "cursor-context-menu focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground",
+            )}
+            aria-label={[
+              environment.label,
+              label,
+              subtitle ?? routeStateLabel(edge.state, gt),
+            ].join(", ")}
+            aria-haspopup="menu"
+            aria-disabled={busy !== undefined}
+            aria-busy={busy === edge.routeId}
+            onFocus={(event) => {
+              if (event.currentTarget.matches(":focus-visible")) onReveal(pill);
+            }}
+            onContextMenu={openMenu}
+            onKeyDown={openContextMenuFromKeyboard}
+            onClick={(event) => {
+              if (
+                event.detail === 0 ||
+                ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "touch")
+              )
+                void openMenu(event);
+            }}
+          >
+            {content}
+          </button>
         );
       })}
       {links.map((edge) => {
@@ -2205,7 +2389,7 @@ const FleetScene = memo(function FleetScene({
                   spoken,
                   ...routes.map(
                     (edge) =>
-                      `${edge.routeLabel ?? routeKindLabel(edge.routeKind, gt)}: ${routeStateLabel(edge.state, gt)}`,
+                      `${edge.routeLabel ?? routeKindLabel(edge.routeKind, gt)}: ${routeRole(edge, environment) === "secondary" ? gt`Secondary` : routeStateLabel(edge.state, gt)}`,
                   ),
                 ].join(", "),
               )}

@@ -531,6 +531,66 @@ function makeSnapshot(overrides: Partial<TerminalSessionSnapshot> = {}): Termina
   };
 }
 
+effectIt.effect(
+  "a route change emits each terminal sequence once per environment and generation",
+  () =>
+    Effect.gen(function* () {
+      const delivered = yield* Queue.unbounded<TerminalBufferState>();
+      const harness = yield* makeTerminalAtomsHarness({
+        onEmit: (value) => Queue.offer(delivered, value as TerminalBufferState).pipe(Effect.asVoid),
+      });
+      const input = { threadId, terminalId: "term-1" };
+      const output = (sequence: number): TerminalAttachStreamEvent => ({
+        ...input,
+        type: "output",
+        data: "x",
+        sequence,
+      });
+      for (const id of [environmentId, EnvironmentId.make("other")]) {
+        const registry = AtomRegistry.make();
+        const stop = registry.subscribe(
+          harness.atoms.observe({ environmentId: id, input }),
+          () => {},
+          { immediate: true },
+        );
+        try {
+          expect(yield* Queue.take(harness.observeInputs)).not.toHaveProperty("afterSequence");
+          yield* Queue.offer(harness.events, {
+            type: "snapshot",
+            snapshot: makeSnapshot({ history: "x", sequence: 1, sessionGeneration: "gen" }),
+          });
+          yield* Queue.offerAll(harness.events, [output(2), output(3)]);
+          const seen: number[] = [];
+          const receiveThrough = Effect.fnUntraced(function* (end: number) {
+            for (;;) {
+              const buffer = yield* Queue.take(delivered);
+              if (buffer.lastSequence !== null) seen.push(buffer.lastSequence);
+              if (buffer.lastSequence === end) return terminalOutputText(buffer.output);
+            }
+          });
+          expect(yield* receiveThrough(3)).toBe("xxx");
+          yield* harness.reconnectSession();
+          expect(yield* Queue.take(harness.observeInputs)).toMatchObject({
+            afterSequence: 3,
+            sessionGeneration: "gen",
+          });
+          yield* Queue.offerAll(harness.events, [output(3), output(4), output(5)]);
+          expect(yield* receiveThrough(5)).toBe("xxxxx");
+          expect(seen).toEqual([1, 2, 3, 4, 5]);
+          yield* Queue.offer(harness.events, {
+            type: "snapshot",
+            snapshot: makeSnapshot({ history: "reset", sequence: 1, sessionGeneration: "new" }),
+          });
+          yield* Queue.offer(harness.events, output(2));
+          expect(yield* receiveThrough(2)).toBe("resetx");
+        } finally {
+          stop();
+          registry.dispose();
+        }
+      }
+    }),
+);
+
 effectIt.effect("attach waits for a pending open of the same terminal", () =>
   Effect.gen(function* () {
     const order: Array<string> = [];

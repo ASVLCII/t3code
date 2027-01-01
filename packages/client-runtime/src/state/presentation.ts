@@ -80,6 +80,8 @@ function sameConnection(
 ): boolean {
   return (
     left.phase === right.phase &&
+    left.generation === right.generation &&
+    left.secondaryRouteId === right.secondaryRouteId &&
     left.error === right.error &&
     left.traceId === right.traceId &&
     left.signInMissing === right.signInMissing

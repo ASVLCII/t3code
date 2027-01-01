@@ -192,7 +192,17 @@ export type SupervisorConnectionPhase =
 
 export type ConnectionAttemptStage = "preparing" | "opening" | "synchronizing";
 
+export type RouteRoleRequest = { readonly generation: number } & (
+  | { readonly role: "primary" | "secondary"; readonly routeId: string }
+  | {
+      readonly role: "secondary";
+      readonly routeId: null;
+      readonly expectedSecondaryRouteId: string;
+    }
+);
+
 export interface SupervisorConnectionState {
+  readonly secondaryRouteId?: string;
   readonly desired: boolean;
   readonly network: NetworkStatus;
   readonly phase: SupervisorConnectionPhase;

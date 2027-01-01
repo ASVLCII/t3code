@@ -818,9 +818,9 @@ export interface FleetLayout {
 
 const HEADER = 28;
 const CLIENT = { height: 44 };
-const PILL = { height: 18 };
+const PILL = { height: 30 };
 /** How far apart route names sit in their column beside a card. */
-const FLEET_ROUTE_PITCH = 22;
+const FLEET_ROUTE_PITCH = 34;
 /** How far that column may reach into the gap above and below its card's place. */
 const PILL_OVERHANG = 9;
 /** `nameLine` is the most characters of a name the narrowest card sets on one line. */

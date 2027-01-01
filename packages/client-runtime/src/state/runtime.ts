@@ -753,8 +753,14 @@ function queryConnectionAtoms<R, ER>(
       const next = AsyncResult.getOrElse(get(connectionAtom(environmentId)), () => null);
       const previous = Option.getOrNull(get.self<EnvironmentConnection | null>());
       if (previous === null || next === null) return next;
-      const [{ confirmedResumes: _previous, ...previousState }, previousSession] = previous;
-      const [{ confirmedResumes: _next, ...nextState }, nextSession] = next;
+      const [
+        { confirmedResumes: _previous, secondaryRouteId: _oldStandby, ...previousState },
+        previousSession,
+      ] = previous;
+      const [
+        { confirmedResumes: _next, secondaryRouteId: _newStandby, ...nextState },
+        nextSession,
+      ] = next;
       const same =
         Option.getOrUndefined(previousSession) === Option.getOrUndefined(nextSession) &&
         (Object.keys(nextState) as Array<keyof typeof nextState>).every((key) =>

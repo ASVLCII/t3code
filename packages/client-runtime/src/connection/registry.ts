@@ -34,6 +34,7 @@ import type {
   ConnectionTarget,
   NetworkStatus,
   PersistedConnectionTarget,
+  RouteRoleRequest,
   SupervisorConnectionState,
 } from "./model.ts";
 import { ConnectionBlockedError } from "./model.ts";
@@ -260,6 +261,17 @@ interface EnvironmentServiceScope {
   readonly scope: Scope.Closeable;
 }
 
+export const setRouteRole = (environmentId: EnvironmentId, request: RouteRoleRequest) =>
+  EnvironmentRegistry.use((registry) =>
+    registry.run(
+      environmentId,
+      EnvironmentSupervisor.EnvironmentSupervisor.use(
+        (supervisor) =>
+          supervisor.setRouteRole?.(request) ?? Effect.fail(EnvironmentSupervisor.routeChanged()),
+      ),
+    ),
+  );
+
 /** @public */
 export const make = Effect.gen(function* () {
   const registryScope = yield* Scope.Scope;
@@ -419,9 +431,11 @@ export const make = Effect.gen(function* () {
     if (lease === undefined) {
       return;
     }
-    const next = new Map(current);
-    next.delete(environmentId);
-    yield* SubscriptionRef.set(serviceScopes, next);
+    yield* SubscriptionRef.update(serviceScopes, (latest) => {
+      const next = new Map(latest);
+      next.delete(environmentId);
+      return next;
+    });
     yield* Scope.close(lease.scope, Exit.void);
   });
 
@@ -817,6 +831,7 @@ export const make = Effect.gen(function* () {
   const replaceRoutesLocked = Effect.fn("EnvironmentRegistry.replaceRoutesLocked")(function* (
     previous: ConnectionCatalogEntry,
     routes: ReadonlyArray<ConnectionRoute>,
+    options?: { readonly removing?: boolean },
   ) {
     const environmentId = previous.target.environmentId;
     const next = withRoutes(previous, routes);
@@ -824,6 +839,22 @@ export const make = Effect.gen(function* () {
       yield* forgetRoutingTrust(environmentId, "set-connection-routes");
     }
     yield* registrations.setRoutes(environmentId, persistedRoutes(next.entry));
+    // A removed standby may still own commands sent before it was demoted.
+    if (options?.removing) {
+      const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+      if (
+        lease?.supervisor.removeInactiveRoutes &&
+        (yield* lease.supervisor.removeInactiveRoutes(next.entry))
+      ) {
+        yield* SubscriptionRef.update(serviceScopes, (current) =>
+          new Map(current).set(environmentId, { ...lease, entry: next.entry }),
+        );
+        yield* SubscriptionRef.update(entries, (current) =>
+          new Map(current).set(environmentId, next.entry),
+        );
+        return;
+      }
+    }
     yield* installEntryLocked(next.entry);
   });
 
@@ -1239,7 +1270,7 @@ export const make = Effect.gen(function* () {
         const remaining = routesAfterRemoving(routes, routeId);
         if (remaining.length === 0) return yield* removeLocked(environmentId);
         yield* forgetLastConnectedRoute(environmentId, remaining);
-        yield* replaceRoutesLocked(entry, remaining);
+        yield* replaceRoutesLocked(entry, remaining, { removing: true });
         const profile = Option.getOrNull(route.profile);
         if (profile !== null && isSshConnectionProfile(profile)) {
           yield* disconnectSsh(environmentId, profile);
