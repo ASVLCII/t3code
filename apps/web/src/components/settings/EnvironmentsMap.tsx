@@ -1695,11 +1695,24 @@ const FleetScene = memo(function FleetScene({
                 d={geometry.d}
                 stroke="currentColor"
                 strokeLinecap="butt"
-                strokeWidth={role === "secondary" ? 1.75 : 1}
-                strokeDasharray={role === "secondary" || connecting ? SECONDARY_DASH : undefined}
+                strokeWidth={1}
+                strokeDasharray={connecting ? SECONDARY_DASH : undefined}
                 className={cn(
-                  role === "secondary" ? "text-success" : "text-muted-foreground/60",
+                  "text-muted-foreground/60 motion-safe:transition-opacity motion-safe:duration-200",
+                  role === "secondary" && "opacity-0",
+                  role === "primary" && "motion-safe:delay-400",
                   connecting && "motion-safe:animate-route-connecting",
+                )}
+              />
+              <path
+                d={geometry.d}
+                stroke="currentColor"
+                strokeWidth={1.75}
+                strokeDasharray={SECONDARY_DASH}
+                className={cn(
+                  "text-success motion-safe:transition-opacity motion-safe:duration-200",
+                  role !== "secondary" && "opacity-0",
+                  role === "primary" && "motion-safe:delay-400",
                 )}
               />
               <path
@@ -1710,11 +1723,7 @@ const FleetScene = memo(function FleetScene({
                 strokeWidth={1.75}
                 strokeDasharray="1 1"
                 strokeDashoffset={role === "primary" ? 0 : 1}
-                className={cn(
-                  "text-success",
-                  role === "primary" &&
-                    "motion-safe:transition-[stroke-dashoffset] motion-safe:duration-500",
-                )}
+                className="text-success motion-safe:transition-[stroke-dashoffset] motion-safe:duration-400 motion-safe:ease-out"
               />
             </g>
           );
@@ -1846,31 +1855,34 @@ const FleetScene = memo(function FleetScene({
           role === "primary" ? gt`Primary` : role === "secondary" ? gt`Secondary` : null;
         const style = { left: pill.x, top: pill.y, width: pill.width, height: pill.height };
         const className = cn(
-          "absolute flex flex-col items-center justify-center rounded-lg bg-background px-0.5 text-2xs leading-3 text-foreground",
-          role === "primary" && "border border-success",
-          role === "unused" && "border border-muted-foreground/60 text-muted-foreground",
+          "absolute flex flex-col items-center justify-center rounded-lg border border-transparent bg-background px-0.5 text-2xs leading-3 text-foreground motion-safe:transition-colors motion-safe:duration-200",
+          role === "primary" && "border-success",
+          role === "unused" && "border-muted-foreground/60 text-muted-foreground",
           routeLit(edge) ? "z-1" : "text-muted-foreground",
         );
         const content = (
           <>
-            {role === "secondary" && (
-              <svg
-                aria-hidden
-                className="pointer-events-none absolute inset-0 size-full text-success"
-              >
-                <rect
-                  x={0.5}
-                  y={0.5}
-                  width={pill.width - 1}
-                  height={pill.height - 1}
-                  rx={7.5}
-                  fill="none"
-                  stroke="currentColor"
-                  pathLength={32}
-                  strokeDasharray="1 1"
-                />
-              </svg>
-            )}
+            <svg
+              aria-hidden
+              className={cn(
+                "pointer-events-none absolute -inset-px text-success motion-safe:transition-opacity motion-safe:duration-200",
+                role !== "secondary" && "opacity-0",
+              )}
+              width={pill.width}
+              height={pill.height}
+            >
+              <rect
+                x={0.5}
+                y={0.5}
+                width={pill.width - 1}
+                height={pill.height - 1}
+                rx={7.5}
+                fill="none"
+                stroke="currentColor"
+                pathLength={32}
+                strokeDasharray="1 1"
+              />
+            </svg>
             <span
               className={cn("max-w-full truncate", edge.routeLabel && "text-3xs tracking-tight")}
             >
