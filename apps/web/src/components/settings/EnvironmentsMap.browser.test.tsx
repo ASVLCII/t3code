@@ -294,6 +294,14 @@ it("swaps or disables only the live secondary and follows the prepared route", a
   await expect.element(primary).toBeVisible();
   await screen.rerender(mapView([machine("Desk", "lan")], "vpn"));
   const secondary = screen.getByRole("button", { name: "Desk, LAN, Secondary" });
+  const border = secondary.element().querySelector("rect");
+  if (!border) throw new Error("Missing secondary route border");
+  const inset = 0.5 + border.rx.baseVal.value * (1 - Math.SQRT1_2);
+  for (const x of [inset, border.width.baseVal.value + 1 - inset]) {
+    for (const y of [inset, border.height.baseVal.value + 1 - inset]) {
+      expect(border.isPointInStroke(new DOMPoint(x, y))).toBe(true);
+    }
+  }
   expect(solidRoutes()).toHaveLength(1);
   expect(solidRoutes()[0]).not.toBe(initialRoute);
   await secondary.click({ button: "right" });

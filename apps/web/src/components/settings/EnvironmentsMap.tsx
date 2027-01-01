@@ -1850,6 +1850,13 @@ const FleetScene = memo(function FleetScene({
         const geometry = layout.routes.get(edge.id);
         if (geometry === undefined) return null;
         const { pill } = geometry;
+        // Center a dash on each rounded corner, including at compact map widths.
+        const radius = 7.5;
+        const corner = (Math.PI * radius) / 2;
+        const horizontal = pill.width - 1 - 2 * radius + corner;
+        const vertical = pill.height - 1 - 2 * radius + corner;
+        const dashCount = 2 * (Math.round((2 * horizontal) / vertical) + 2);
+        const period = (2 * (horizontal + vertical)) / dashCount;
         const environment = environmentById.get(edge.to);
         const role = routeRole(edge, environment);
         const label = edge.routeLabel ?? routeKindLabel(edge.routeKind, gt);
@@ -1878,11 +1885,12 @@ const FleetScene = memo(function FleetScene({
                 y={0.5}
                 width={pill.width - 1}
                 height={pill.height - 1}
-                rx={7.5}
+                rx={radius}
                 fill="none"
                 stroke="currentColor"
-                pathLength={32}
-                strokeDasharray="1 1"
+                pathLength={dashCount}
+                strokeDasharray="0.55 0.45"
+                strokeDashoffset={0.275 + corner / (2 * period)}
               />
             </svg>
             <span
